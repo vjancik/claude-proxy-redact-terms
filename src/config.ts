@@ -1,7 +1,8 @@
 // Loads claude-filter.toml. Validation is strict: a misspelt option must never silently weaken a rule.
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { Matcher, type MatchOptions, type RuleSpec } from "./matcher.ts";
+import { join, relative, resolve } from "node:path";
+import { Matcher, type MatchOptions, type RuleSpec, validate } from "./matcher.ts";
+import { type ListedTerm, looksLikeCsv, parseWordList, unignoredLists } from "./wordlist.ts";
 
 export const CONFIG_FILE = "claude-filter.toml";
 
@@ -26,7 +27,13 @@ export interface Config {
   /** Problems that don't stop the filter from working. */
   warnings: string[];
   /** What was loaded, without revealing any values. */
-  summary: { rules: number; secrets: string[]; skippedSecrets: string[]; missingEnvFiles: string[] };
+  summary: {
+    rules: number;
+    lists: { file: string; terms: number }[];
+    secrets: string[];
+    skippedSecrets: string[];
+    missingEnvFiles: string[];
+  };
 }
 
 type Table = Record<string, unknown>;
@@ -139,8 +146,30 @@ function secretValues(value: string, minLength: number): string[] {
   return [...new Set(values)].filter((v) => v.length >= Math.min(minLength, 4) && !HARMLESS.has(v.toLowerCase()));
 }
 
-const MANY_TERMS = 2000;
+const MANY_TERMS = 100_000;
 const MANY_TYPO_TERMS = 10;
+// Typo matching compares every term with every word, so a large list would stall requests for minutes.
+const MAX_TYPO_TERMS = 500;
+
+// Ordinary words in code. Hiding them leaves Claude with files it can't make sense of.
+const COMMON_WORDS = new Set(
+  (
+    "access account action address agent api app apply args array async await base batch block body bool boolean " +
+    "branch break build button cache call case catch change char check child class clear client close code color " +
+    "column command commit config connect const content context copy count create current data database date debug " +
+    "default delete description detail dev edit else email empty entry enum error event exit export false field file " +
+    "filter find first float folder form format function get global group handle hash head header height host html " +
+    "icon image import index info init input insert int interface item job join json key label last length level limit " +
+    "line link list load local lock log login loop main map mark match max merge message method min mode model module " +
+    "name new next node null number object offset open option order output package page param parent parse password " +
+    "path pattern plan point port post prefix price print private process product project prompt property public push " +
+    "query queue read record release remove render report request reset resource response result return role root " +
+    "route row rule run save schema scope script search select send server service session set setting shell size " +
+    "skill sort source start state status step stop store stream string style summary switch system table tag target " +
+    "task template test text then time title token tool total trace transfer true type undefined update url use user " +
+    "value version view void wait warning while width window word work write"
+  ).split(" "),
+);
 // Usually absent, so their absence isn't worth a warning.
 const OPTIONAL_ENV_FILES = [".env", ".env.local"];
 
@@ -183,10 +212,36 @@ function parsePort(raw: Table): number {
 /** Reads only the port, so that the proxy can start and report any other problem itself. */
 export function readPort(root: string): number {
   const text = read(join(root, CONFIG_FILE));
-  return text === null ? fail(`not found in ${root}`) : parsePort(parse(text));
+  return text === null ? fail(`not found in ${root}`) : parsePort(parse(toText(text)));
 }
 
-function build(text: string, readEnv: (file: string) => string | null): Config {
+/** Reasons to doubt a term, phrased for a single term and for several terms of a word list. */
+function doubts(term: string, options: MatchOptions): { one: string; many: string }[] {
+  const key = term.toLowerCase().replace(/[\s_-]+/g, "");
+  const { length } = key;
+  const found: { one: string; many: string }[] = [];
+  const anywhere = options.boundary === "none" && length <= 4;
+  if (anywhere || length <= 2 || (length === 3 && options.case === "insensitive")) {
+    const fix = anywhere
+      ? 'Use boundary = "word" or a longer term'
+      : length === 3
+        ? 'Use case = "sensitive" or a longer term'
+        : "Use a longer term";
+    found.push({
+      one: `only ${length} character${length === 1 ? "" : "s"}, so it may hide unrelated text. ${fix}`,
+      many: "are very short, so they may hide unrelated text",
+    });
+  }
+  if (COMMON_WORDS.has(key) && (options.case === "insensitive" || term === term.toLowerCase())) {
+    found.push({
+      one: 'an ordinary word in code, so Claude will see gaps all over. Use case = "sensitive" or a longer term',
+      many: "are ordinary words in code, so Claude will see gaps all over",
+    });
+  }
+  return found;
+}
+
+function build(text: string, readFile: (file: string) => Buffer | null): Config {
   const raw = parse(text);
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -210,7 +265,11 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
 
   attempt(
     () =>
-      checkKeys(raw, ["port", "upstream", "images", "terms", "allow", "defaults", "rule", "secrets"], "the top level"),
+      checkKeys(
+        raw,
+        ["port", "upstream", "images", "terms", "term_files", "allow", "defaults", "rule", "secrets"],
+        "the top level",
+      ),
     undefined,
   );
   const port = attempt(() => parsePort(raw), 0);
@@ -227,16 +286,20 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
   const specs: RuleSpec[] = [];
   const seen = new Map<string, string>();
   const regexes: [where: string, regex: RegExp][] = [];
-  /** Compiles each rule on its own first, so that errors can name it without quoting the term. */
-  const add = (spec: RuleSpec, where: string, target = specs) => {
+  /** Each rule is checked on its own first, so that errors can name it without quoting the term. */
+  const problem = (spec: RuleSpec): string | null => {
     try {
-      new Matcher([spec]);
-      target.push(spec);
-      return true;
+      validate(spec);
+      return null;
     } catch (error) {
-      errors.push(`${where}: ${error instanceof SyntaxError ? "invalid regex" : (error as Error).message}`);
-      return false;
+      return error instanceof SyntaxError ? "invalid regex" : (error as Error).message;
     }
+  };
+  const add = (spec: RuleSpec, where: string, target = specs) => {
+    const message = problem(spec);
+    if (message) errors.push(`${where}: ${message}`);
+    else target.push(spec);
+    return !message;
   };
   const addTerm = (term: string, options: MatchOptions, label: string | undefined, where: string) => {
     if (!add({ kind: "term", term, options, label }, where)) return;
@@ -247,23 +310,62 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
     const earlier = seen.get(key);
     if (earlier) warnings.push(`${where}: same term as ${earlier}`);
     else seen.set(key, where);
-    const { length } = key;
-    const anywhere = options.boundary === "none" && length <= 4;
-    if (anywhere || length <= 2 || (length === 3 && options.case === "insensitive")) {
-      const fix = anywhere
-        ? 'Use boundary = "word" or a longer term'
-        : length === 3
-          ? 'Use case = "sensitive" or a longer term'
-          : "Use a longer term";
+    for (const { one } of doubts(term, options)) warnings.push(`${where}: ${one}`);
+  };
+
+  const lists: Config["summary"]["lists"] = [];
+  const addList = (file: string, options: MatchOptions, label: string | undefined, where: string) => {
+    const content = readFile(file);
+    if (!content) return fail(`${where}: "${file}" doesn't exist, so its terms can't be hidden`);
+    let listed: ListedTerm[];
+    try {
+      listed = parseWordList(file, content);
+    } catch (error) {
+      return fail(`${file} ${(error as Error).message}`);
+    }
+    // Problems are grouped, so that a long list can't flood the output.
+    const groups = new Map<string, { into: string[]; lines: number[] }>();
+    const note = (into: string[], message: string, line: number) => {
+      const group = groups.get(message);
+      if (group) group.lines.push(line);
+      else groups.set(message, { into, lines: [line] });
+    };
+    const unique = new Set<string>();
+    for (const { term, line } of listed) {
+      if (unique.has(term)) continue;
+      if (!/[\p{L}\p{N}]/u.test(term)) {
+        note(warnings, "have no letters or digits and are ignored", line);
+        continue;
+      }
+      unique.add(term);
+      const spec: RuleSpec = { kind: "term", term, options, label };
+      const message = problem(spec);
+      if (message) {
+        note(errors, `can't be used: ${message}`, line);
+        continue;
+      }
+      specs.push(spec);
+      for (const { many } of doubts(term, options)) note(warnings, many, line);
+    }
+    for (const [message, { into, lines }] of groups) {
+      const shown = lines.slice(0, 5).join(", ") + (lines.length > 5 ? "..." : "");
+      into.push(`${file}: ${lines.length} term(s) ${message} (line${lines.length > 1 ? "s" : ""} ${shown})`);
+    }
+    if (!unique.size) warnings.push(`${file}: contains no terms`);
+    if (looksLikeCsv(file, listed)) {
       warnings.push(
-        `${where}: only ${length} character${length === 1 ? "" : "s"}, so it may hide unrelated text. ${fix}`,
+        `${file}: looks like separated values, but .txt files are read as one term per line. Rename it to .csv`,
       );
     }
+    lists.push({ file, terms: unique.size });
   };
 
   attempt(() => strings(raw.terms, "terms"), []).forEach((term, i) =>
     addTerm(term, defaults, undefined, `terms, entry ${i + 1}`),
   );
+  for (const file of attempt(() => strings(raw.term_files, "term_files"), [])) {
+    attempt(() => addList(file, defaults, undefined, "term_files"), undefined);
+  }
 
   const rules = attempt(
     () => (Array.isArray(raw.rule ?? []) ? ((raw.rule ?? []) as unknown[]) : fail("rules must be written as [[rule]]")),
@@ -273,14 +375,19 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
     const where = `[[rule]] number ${i + 1}`;
     attempt(() => {
       if (!isTable(rule)) return fail(`${where} must be a table`);
-      const { term, terms, regex } = rule;
+      const { term, terms, term_files: files, regex } = rule;
       const label = rule.label as string | undefined;
       const isRegex = regex !== undefined;
       all(
-        () => checkKeys(rule, isRegex ? ["regex", "label", "case"] : ["term", "terms", "label", ...OPTION_KEYS], where),
         () =>
-          [term, terms, regex].filter((v) => v !== undefined).length === 1 ||
-          fail(`${where} needs exactly one of: term, terms, regex`),
+          checkKeys(
+            rule,
+            isRegex ? ["regex", "label", "case"] : ["term", "terms", "term_files", "label", ...OPTION_KEYS],
+            where,
+          ),
+        () =>
+          [term, terms, files, regex].filter((v) => v !== undefined).length === 1 ||
+          fail(`${where} needs exactly one of: term, terms, term_files, regex`),
         () =>
           label === undefined ||
           (typeof label === "string" && /^[A-Za-z0-9_.-]+$/.test(label)) ||
@@ -296,13 +403,17 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
         return;
       }
       const options = matchOptions(rule, defaults, where);
+      for (const file of strings(files, `term_files in ${where}`)) {
+        attempt(() => addList(file, options, label, `term_files in ${where}`), undefined);
+      }
+      if (files !== undefined) return;
       const list = strings(term !== undefined ? [term] : terms, `terms in ${where}`);
       list.forEach((t, n) => addTerm(t, options, label, list.length > 1 ? `${where}, entry ${n + 1}` : where));
     }, undefined);
   });
   const listed = specs.length;
 
-  const summary: Config["summary"] = { rules: listed, secrets: [], skippedSecrets: [], missingEnvFiles: [] };
+  const summary: Config["summary"] = { rules: listed, lists, secrets: [], skippedSecrets: [], missingEnvFiles: [] };
   const secrets = table("secrets", ["env_files", "min_length", "ignore_keys"]);
   const minLength = attempt(() => {
     const value = secrets.min_length ?? 6;
@@ -312,14 +423,14 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
   }, 6);
   const ignored = attempt(() => strings(secrets.ignore_keys, "ignore_keys in [secrets]"), []);
   for (const file of attempt(() => strings(secrets.env_files, "env_files in [secrets]"), [])) {
-    const content = readEnv(file);
+    const content = readFile(file);
     if (content === null) {
       summary.missingEnvFiles.push(file);
       if (!OPTIONAL_ENV_FILES.includes(file))
         warnings.push(`env_files in [secrets]: "${file}" doesn't exist, so nothing from it is hidden`);
       continue;
     }
-    for (const [key, value] of parseEnv(content)) {
+    for (const [key, value] of parseEnv(content.toString("utf8"))) {
       const values = ignored.includes(key) ? [] : secretValues(value, minLength);
       if (!values.length) {
         if (value) summary.skippedSecrets.push(key);
@@ -345,6 +456,12 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
   attempt(() => strings(raw.allow, "allow"), []).forEach((term, i) =>
     add({ kind: "term", term, options: { ...defaults, typos: 0 } }, `allow, entry ${i + 1}`, allow),
   );
+  const typoTerms = specs.filter((s) => s.kind === "term" && s.options.typos > 0).length;
+  if (typoTerms > MAX_TYPO_TERMS) {
+    errors.push(
+      `${typoTerms} terms use typos, but more than ${MAX_TYPO_TERMS} would stall requests. Set typos only on the rules that need it`,
+    );
+  }
   if (errors.length) throw new ConfigError(errors);
 
   if (!listed) {
@@ -355,8 +472,7 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
     );
   }
   if (listed > MANY_TERMS)
-    warnings.push(`${listed} terms and rules: more than ${MANY_TERMS} can slow down every request`);
-  const typoTerms = specs.filter((s) => s.kind === "term" && s.options.typos > 0).length;
+    warnings.push(`${listed} terms and rules: more than ${MANY_TERMS} take seconds to load and a lot of memory`);
   if (typoTerms > MANY_TYPO_TERMS)
     warnings.push(`${typoTerms} terms use typos: more than ${MANY_TYPO_TERMS} can slow down requests`);
   for (const [where, regex] of regexes) {
@@ -380,15 +496,20 @@ function build(text: string, readEnv: (file: string) => string | null): Config {
   }
 }
 
-/** Reads the config and reloads it whenever the file or one of its .env files changes. */
+/** Reads the config and reloads it whenever it or a file it refers to changes. */
 export class ConfigSource {
-  private files = new Map<string, string | null>();
+  private files = new Map<string, Buffer | null>();
   private current: Config | null = null;
 
   constructor(readonly root: string) {}
 
   load(): Config {
-    const unchanged = this.current && [...this.files].every(([path, content]) => read(path) === content);
+    const unchanged =
+      this.current &&
+      [...this.files].every(([path, content]) => {
+        const now = read(path);
+        return now && content ? now.equals(content) : now === content;
+      });
     if (unchanged) return this.current!;
     this.current = null;
     this.files.clear();
@@ -399,11 +520,18 @@ export class ConfigSource {
     };
     const text = track(join(this.root, CONFIG_FILE));
     if (text === null) return fail(`not found in ${this.root}`);
-    this.current = build(text, (file) => track(resolve(this.root, file)));
-    return this.current;
+    const config = build(toText(text), (file) => track(resolve(this.root, file)));
+    const lists = config.summary.lists.map(({ file }) => resolve(this.root, file));
+    for (const path of unignoredLists(this.root, lists)) {
+      config.warnings.push(`${relative(this.root, path)}: git doesn't ignore this word list. Add it to .gitignore`);
+    }
+    this.current = config;
+    return config;
   }
 }
 
-function read(path: string): string | null {
-  return existsSync(path) ? readFileSync(path, "utf8") : null;
+function read(path: string): Buffer | null {
+  return existsSync(path) ? readFileSync(path) : null;
 }
+
+const toText = (content: Buffer) => content.toString("utf8").replace(/^\ufeff/, "");

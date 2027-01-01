@@ -139,6 +139,7 @@ beforeAll(() => {
   file("bash-fail.txt", "Acme-bashfail");
   file("code.ts", `const client = "Acme-read";\nconst bug = 1;\n`);
   file("grep.txt", "grepline Acme-grep");
+  file("terms.txt", "Nimbus\nAcme\n");
   file("mention.txt", "Acme-mention");
   file("CLAUDE.md", "Acme-claudemd");
   const git = (...args: string[]) =>
@@ -152,7 +153,8 @@ beforeAll(() => {
   writeFileSync(
     path,
     readFileSync(path, "utf8")
-      .replace("terms = [", `terms = [ "Acme",`)
+      .replace("term_files = [", `term_files = [ "terms.txt",`)
+      .replace("\nterms = [", `\nterms = [ "Pattern", "Command", "Object",`)
       .replace("\nimages", `\nupstream = "http://127.0.0.1:${api.port}"\nimages`),
   );
   port = new ConfigSource(root).load().port;
@@ -171,6 +173,9 @@ test.skipIf(!claude)(
     expect(output).toContain("done");
     expect(bodies.length).toBeGreaterThan(steps.length);
     expect(received().match(/acme-?\w*/gi)).toBeNull();
+    // Claude Code's own field names stay, even though they're on the list as ordinary words.
+    expect(received()).toContain('"pattern":');
+    expect(received()).toContain('"command":');
     // Proves each channel was really exercised rather than simply absent.
     for (const channel of ["bashok", "bashfail", "read", "grep", "mention", "commit", "prompt"]) {
       expect(received()).toContain(`[REDACTED]-${channel}`);

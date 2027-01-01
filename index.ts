@@ -73,6 +73,7 @@ function check(root: string): boolean {
       [
         green("Config is valid."),
         `${dim("Terms and rules:")} ${summary.rules}`,
+        ...summary.lists.map(({ file, terms }) => `${dim("Word list:")} ${file} (${terms} terms)`),
         `${dim("Hidden .env values:")} ${list(summary.secrets)}`,
         `${dim("Not hidden (too short or harmless):")} ${list(summary.skippedSecrets)}`,
         `${dim("Missing env files:")} ${list(summary.missingEnvFiles)}`,

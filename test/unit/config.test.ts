@@ -31,7 +31,7 @@ describe("warnings", () => {
       `terms = [${Array.from({ length: 11 }, (_, i) => `"Customer${String.fromCharCode(97 + i)}"`)}]\n[defaults]\ntypos = 1`,
       "11 terms use typos",
     ],
-    ["many terms", `terms = [${Array.from({ length: 2001 }, (_, i) => `"Customer${i}"`)}]`, "2001 terms and rules"],
+    ["ordinary word", `terms = ["Strings", "string"]`, "terms, entry 2: an ordinary word in code"],
     ["exponential regex", `[[rule]]\nregex = '(a+)+$'`, "very slow on long text"],
     ["quadratic regex", `[[rule]]\nregex = '[\\w.+-]+@example'`, "very slow on long text"],
   ];
@@ -55,11 +55,11 @@ describe("warnings", () => {
   });
   test("the template's examples have none", () => {
     const toml = TEMPLATE.replace("__PORT__", "40000").replace(
-      /^(\s*)# (?="|\[\[rule|terms =|case =|label =|regex =)/gm,
+      /^(\s*)# (?="|\[\[rule|terms =|term_files =|case =|label =|regex =)/gm,
       "$1",
     );
-    const config = load(toml);
-    expect(config.summary.rules).toBe(5);
+    const config = load(toml, { "clients.txt": "Nimbus Ltd", "people.csv": "Jana Testova" });
+    expect(config.summary.rules).toBe(7);
     expect(config.warnings).toEqual([]);
   });
 });

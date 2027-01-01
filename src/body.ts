@@ -22,12 +22,41 @@ const OPAQUE = new Set([
 ]);
 // Identifiers that can hold user-chosen words (MCP tool names) but can't hold a placeholder.
 const IDENTIFIERS = new Set(["name", "tool_name"]);
-// Free-form content: every string inside is data, whatever its key is called.
-const DATA = new Set(["input", "input_schema"]);
+
+// Parts of a JSON schema. Everything not listed here is treated as data.
+const SCHEMA_KEYWORDS = new Set(["type", "format", "$schema"]);
+const SCHEMA_TEXT = new Set(["description", "title"]);
+const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions"]);
+const SUBSCHEMAS = new Set(["items", "prefixItems", "anyOf", "oneOf", "allOf", "not", "additionalProperties"]);
 
 const BILLING_HEADER = /^x-anthropic-billing-header:[^\n]*$/;
 
 const isObject = (v: Json | undefined): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Claude Code's own tools. Their names and field names are part of the program, so they reveal nothing and must
+ * stay intact even when a term happens to be an ordinary word like "Pattern". Other tools are defined by users.
+ */
+const isBuiltin = (name: Json | undefined) =>
+  typeof name === "string" && !name.startsWith("mcp__") && name !== "StructuredOutput";
+
+const isBuiltinToolName = (block: JsonObject, key: string) =>
+  IDENTIFIERS.has(key) &&
+  isBuiltin(block[key]) &&
+  ("input_schema" in block || (typeof block.type === "string" && /tool|_\d{8}$/.test(block.type)));
+
+function fieldNames(schema: Json | undefined, into: Set<string>) {
+  if (Array.isArray(schema)) for (const s of schema) fieldNames(s, into);
+  if (!isObject(schema)) return;
+  for (const [key, child] of Object.entries(schema)) {
+    if (SCHEMA_MAPS.has(key) && isObject(child)) {
+      for (const [name, sub] of Object.entries(child)) {
+        into.add(name);
+        fieldNames(sub, into);
+      }
+    } else if (SUBSCHEMAS.has(key)) fieldNames(child, into);
+  }
+}
 
 export function redactBody(body: unknown, config: Config, onHit?: (label: string) => void): unknown {
   const { matcher } = config;
@@ -38,33 +67,77 @@ export function redactBody(body: unknown, config: Config, onHit?: (label: string
     );
   };
 
-  const walk = (value: Json, path: string, inData: boolean): Json => {
-    if (typeof value === "string") return BILLING_HEADER.test(value) && path.startsWith("system") ? value : text(value);
-    if (Array.isArray(value)) return value.map((v, i) => walk(v, `${path}[${i}]`, inData));
-    if (!isObject(value)) return value;
-    if (!inData) {
-      const withheld = withholdMedia(value, config);
-      if (withheld) return withheld;
+  const builtinFields = new Set<string>();
+  if (isObject(body as Json) && Array.isArray((body as JsonObject).tools)) {
+    for (const tool of (body as { tools: Json[] }).tools) {
+      if (isObject(tool) && isBuiltin(tool.name)) fieldNames(tool.input_schema, builtinFields);
     }
+  }
+
+  /** Free-form content: every string is data, whatever its key is called. */
+  const data = (value: Json, onKey: (key: string) => string): Json => {
+    if (typeof value === "string") return text(value);
+    if (Array.isArray(value)) return value.map((v) => data(v, onKey));
+    if (!isObject(value)) return value;
     const out: JsonObject = {};
     for (const [key, child] of Object.entries(value)) {
-      const childPath = path ? `${path}.${key}` : key;
-      if (inData) {
-        if (matcher.find(key).length) refuse(path, "A field name");
-        out[key] = walk(child, childPath, true);
-      } else if (typeof child === "string" && (OPAQUE.has(key) || (key === "data" && value.type !== "text"))) {
-        out[key] = child;
-      } else if (typeof child === "string" && IDENTIFIERS.has(key)) {
-        if (matcher.find(child).length) refuse(childPath, "A tool name");
-        out[key] = child;
-      } else {
-        out[key] = walk(child, childPath, DATA.has(key));
+      let name = onKey(key);
+      while (name in out) name += "'";
+      out[name] = data(child, onKey);
+    }
+    return out;
+  };
+
+  const schema = (value: Json, path: string, builtin: boolean): Json => {
+    if (Array.isArray(value)) return value.map((v, i) => schema(v, `${path}[${i}]`, builtin));
+    if (!isObject(value)) return value;
+    const checkName = (name: string) => {
+      if (!builtin && matcher.matches(name)) refuse(path, "A field name");
+      return name;
+    };
+    const out: JsonObject = {};
+    for (const [key, child] of Object.entries(value)) {
+      if (SCHEMA_MAPS.has(key) && isObject(child)) {
+        out[key] = Object.fromEntries(
+          Object.entries(child).map(([name, sub]) => [checkName(name), schema(sub, `${path}.${key}`, builtin)]),
+        );
+      } else if (SUBSCHEMAS.has(key)) out[key] = schema(child, `${path}.${key}`, builtin);
+      else if (SCHEMA_TEXT.has(key) && typeof child === "string") out[key] = text(child);
+      else if (SCHEMA_KEYWORDS.has(key) || (key === "required" && builtin)) out[key] = child;
+      else {
+        const safe = data(child, checkName);
+        // Two hidden values must not become two equal entries, which the API would reject.
+        out[key] = key === "enum" && Array.isArray(safe) ? [...new Set(safe)] : safe;
       }
     }
     return out;
   };
 
-  const result = walk(dropTaintedThinking(body as Json, config), "", false);
+  const walk = (value: Json, path: string): Json => {
+    if (typeof value === "string") return BILLING_HEADER.test(value) && path.startsWith("system") ? value : text(value);
+    if (Array.isArray(value)) return value.map((v, i) => walk(v, `${path}[${i}]`));
+    if (!isObject(value)) return value;
+    const withheld = withholdMedia(value, config);
+    if (withheld) return withheld;
+    const out: JsonObject = {};
+    for (const [key, child] of Object.entries(value)) {
+      const childPath = path ? `${path}.${key}` : key;
+      if (key === "input_schema") out[key] = schema(child, childPath, isBuiltin(value.name));
+      // Past tool calls aren't checked against a schema, so an unfamiliar field name can be replaced.
+      else if (key === "input") out[key] = data(child, (k) => (builtinFields.has(k) ? k : text(k)));
+      else if (typeof child === "string" && (OPAQUE.has(key) || (key === "data" && value.type !== "text"))) {
+        out[key] = child;
+      } else if (typeof child === "string" && IDENTIFIERS.has(key)) {
+        if (!isBuiltinToolName(value, key) && matcher.matches(child)) refuse(childPath, "A tool name");
+        out[key] = child;
+      } else {
+        out[key] = walk(child, childPath);
+      }
+    }
+    return out;
+  };
+
+  const result = walk(dropTaintedThinking(body as Json, config), "");
   audit(result, config);
   return result;
 }
@@ -87,8 +160,7 @@ function dropTaintedThinking(body: Json, config: Config): Json {
   const isThinking = (b: Json) => isObject(b) && (b.type === "thinking" || b.type === "redacted_thinking");
   const blocks = body.messages.flatMap((m) => (isObject(m) && Array.isArray(m.content) ? m.content : []));
   const tainted = blocks.some(
-    (b) =>
-      isObject(b) && b.type === "thinking" && typeof b.thinking === "string" && config.matcher.find(b.thinking).length,
+    (b) => isObject(b) && b.type === "thinking" && typeof b.thinking === "string" && config.matcher.matches(b.thinking),
   );
   if (!tainted) return body;
   const messages = body.messages.map((m) => {
@@ -102,19 +174,23 @@ function dropTaintedThinking(body: Json, config: Config): Json {
   return { ...body, messages };
 }
 
-/** Second, deliberately simple check that doesn't share the walker's knowledge of the format. */
-function audit(value: Json, config: Config) {
+/** Second, deliberately simple check of the finished request. */
+function audit(value: Json, config: Config, inside?: "input" | "input_schema") {
   if (typeof value === "string") {
-    if (!BILLING_HEADER.test(value) && config.matcher.redact(value) !== value) {
+    if (!BILLING_HEADER.test(value) && config.matcher.matches(value)) {
       throw new RefusedError("A protected term was still present after redaction.");
     }
   } else if (Array.isArray(value)) {
-    for (const v of value) audit(v, config);
+    for (const v of value) audit(v, config, inside);
   } else if (isObject(value)) {
     for (const [key, child] of Object.entries(value)) {
-      if (OPAQUE.has(key) && typeof child === "string") continue;
-      if (key === "data" && value.type === "base64") continue;
-      audit(child, config);
+      const fixed =
+        inside === "input_schema"
+          ? (SCHEMA_KEYWORDS.has(key) || key === "required") && !isObject(child)
+          : inside !== "input" &&
+            typeof child === "string" &&
+            (OPAQUE.has(key) || (key === "data" && value.type === "base64") || isBuiltinToolName(value, key));
+      if (!fixed) audit(child, config, inside ?? (key === "input" || key === "input_schema" ? key : undefined));
     }
   }
 }

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENTRY, stopProxy } from "../../src/daemon.ts";
+import { ConfigSource } from "../../src/config.ts";
 import { project } from "../helpers.ts";
 
 const PORT = 20000 + (process.pid % 20000);
@@ -66,6 +67,22 @@ test("colours appear only when wanted, and never in hook output", () => {
   expect(
     cli(["filter-hook", root], { hook_event_name: "UserPromptSubmit", session_id: "colours" }, env).out,
   ).not.toContain("\x1b[");
+});
+
+test("a word list that git would commit causes a warning", () => {
+  const repo = project(`term_files = ["list.txt", "ignored.txt"]`, {
+    "list.txt": "Acme",
+    "ignored.txt": "Nimbus",
+    ".gitignore": "ignored.txt",
+  });
+  const { warnings } = new ConfigSource(repo).load();
+  expect(warnings).toEqual([]);
+  // GIT_* variables are set inside git hooks and would point git at the wrong repository.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
+  spawnSync("git", ["init", "-q", repo], { env });
+  expect(new ConfigSource(repo).load().warnings).toEqual([
+    "list.txt: git doesn't ignore this word list. Add it to .gitignore",
+  ]);
 });
 
 test("a session sees its warnings once, and again when they change", () => {

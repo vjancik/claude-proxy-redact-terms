@@ -49,6 +49,31 @@ label = "CLIENT_A"      # Claude sees [REDACTED:CLIENT_A]
 
 Set options under `[defaults]` or on a single `[[rule]]`. Rules can also use `regex`, and `allow` lists exceptions. Values in `.env` files are hidden automatically.
 
+### Load existing word lists
+
+```toml
+term_files = ["clients.txt"]             # uses [defaults]
+
+[[rule]]
+term_files = ["C:/lists/people.csv"]     # can be shared between projects
+case = "sensitive"
+label = "PERSON"
+```
+
+- **`.txt`** files have one term per line, so `Acme, Inc.` stays together.
+- **`.csv`** files are separated by commas, or by semicolons as Excel writes them in some countries. Put quotes around values that contain either. Every value becomes a term, so use a plain list rather than a table export.
+- Files must be UTF-8. A missing or unreadable list is an error and blocks prompts, because its terms would go unprotected.
+- Keep lists out of git. You get a warning if a list inside the project isn't ignored.
+
+### How many terms
+
+Lists of up to 100,000 terms work well. Two kinds of rules are slower, because each one scans all new text:
+
+- **`typos`**: a warning above 10 terms and an error above 500. Set it on single rules, not under `[defaults]`.
+- **`regex`**: usually fast, with a warning for patterns that are slow on long text.
+
+With large lists, ordinary words are the bigger problem: a client called "Target" would be hidden all over your code. `claude-filter check` warns about common ones; `case = "sensitive"` helps.
+
 Changes apply from the next request. Changing terms during a conversation can make Claude lose its earlier reasoning, so a new session is better.
 
 ## Commands
@@ -94,6 +119,7 @@ Images and PDFs are withheld by default because they can't be searched. An MCP t
 
 ## How it works
 
+- `src/term-index.ts` finds all terms in one pass over the text, so the number of terms hardly matters.
 - `src/proxy.ts` receives Claude Code's requests, and `src/body.ts` redacts them, then checks the result again.
 - A prompt hook starts the proxy and blocks the prompt if the config is invalid or the session bypasses the proxy.
 - Tool hooks clean successful tool output in local transcripts, and stop Claude putting placeholders into files, commands and queries.

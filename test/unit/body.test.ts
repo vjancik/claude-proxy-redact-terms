@@ -69,12 +69,73 @@ describe("requests", () => {
   });
   test("tool names and field names that can't be replaced are refused", () => {
     expect(() => run({ tools: [{ name: "mcp__acme__query" }] })).toThrow("tool name");
-    expect(() => run({ tools: [{ name: "t", input_schema: { properties: { acme_id: {} } } }] })).toThrow("field name");
+    expect(() => run({ tools: [{ name: "mcp__db__t", input_schema: { properties: { acme_id: {} } } }] })).toThrow(
+      "field name",
+    );
     const allowed = load(`terms = ["Acme"]\nallow = ["mcp__acme"]`);
     expect(() => redactBody({ tools: [{ name: "mcp__acme__query" }] }, allowed)).not.toThrow();
   });
   test("is deterministic, so prompt caching keeps working", () =>
     expect(run(user({ type: "text", text: "Acme x" }))).toBe(run(user({ type: "text", text: "Acme x" }))));
+});
+
+describe("terms that are ordinary words", () => {
+  const words = load(`terms = ["Pattern", "Read", "Object", "Type", "Properties", "Required", "Content"]`);
+  const input_schema = {
+    type: "object",
+    properties: {
+      pattern: { type: "string", description: "The pattern" },
+      nested: { type: "array", items: { properties: { content: {} } } },
+    },
+    required: ["pattern"],
+  };
+  test("leave Claude Code's own tools intact", () => {
+    const call = { type: "tool_use", id: "toolu_1", name: "Read", input: { pattern: "a pattern" } };
+    const body = {
+      tools: [{ name: "Read", description: "x", input_schema }],
+      tool_choice: { type: "tool", name: "Read" },
+      messages: [{ role: "assistant", content: [call] }],
+    };
+    const out = redactBody(body, words) as typeof body;
+    expect(out.tools[0]!.name).toBe("Read");
+    expect(out.tools[0]!.input_schema.required).toEqual(["pattern"]);
+    expect(out.tools[0]!.input_schema.properties.pattern).toEqual({ type: "string", description: "The [REDACTED]" });
+    expect(out.tools[0]!.input_schema.properties.nested).toEqual(input_schema.properties.nested);
+    expect(out.messages[0]!.content[0]!.input).toEqual({ pattern: "a [REDACTED]" });
+  });
+  test("still count as sensitive in MCP tools and as values", () => {
+    expect(() => redactBody({ tools: [{ name: "mcp__db__get", input_schema }] }, words)).toThrow("field name");
+    expect(() => redactBody({ tools: [{ name: "mcp__read__get" }] }, words)).toThrow("tool name");
+    expect(
+      JSON.stringify(
+        redactBody({ tools: [{ name: "Agent", input_schema: { enum: ["content", "read", "x"] } }] }, words),
+      ),
+    ).toContain('["[REDACTED]","x"]');
+    expect(() => redactBody({ some_block: { name: "Read" } }, words)).toThrow("tool name");
+  });
+  test("unknown field names in past tool calls are replaced, not refused", () => {
+    const input = { answers: { "Is it Acme?": "yes", "Is it ACME?": "no" } };
+    expect(
+      redactBody(
+        { messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "Ask", input }] }] },
+        config,
+      ),
+    ).toEqual({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Ask",
+              input: { answers: { "Is it [REDACTED]?": "yes", "Is it [REDACTED]?'": "no" } },
+            },
+          ],
+        },
+      ],
+    });
+  });
 });
 
 describe("tool hooks", () => {

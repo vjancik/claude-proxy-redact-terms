@@ -1,13 +1,18 @@
 export const TEMPLATE = `# claude-filter: text matching these rules is replaced before Claude sees it.
 # This file holds sensitive terms, so keep it out of git. Changes apply from the next request.
 
-port = __PORT__        # after changing this, run init again
+port = __PORT__        # after changing this, run "claude-filter update"
 images = "block"     # "block" withholds images and PDFs, which can't be searched; or "allow"
 
 # Words and phrases to hide, matched using [defaults] below.
 terms = [
   # "Project Nimbus",
   # "Acme",
+]
+
+# Word lists: .txt with one term per line, or .csv with separated values. Keep them out of git too.
+term_files = [
+  # "clients.txt",
 ]
 
 # Exceptions: never hide these, even if they contain a term.
@@ -30,6 +35,12 @@ encoded = false            # also match base64 and hex forms of the term as writ
 # terms = ["IRIS", "Iris Holding"]
 # case = "sensitive"
 # label = "CLIENT_A"
+
+# Rules can load word lists too.
+# [[rule]]
+# term_files = ["people.csv"]
+# case = "sensitive"
+# label = "PERSON"
 
 # Regular expressions suit data with a known shape, such as database rows. Use single quotes.
 # [[rule]]

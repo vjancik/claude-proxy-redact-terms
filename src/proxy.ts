@@ -44,10 +44,10 @@ export function startProxy(root: string, options: { onIdle?: () => void; onShutd
   async function forward(req: Request, url: URL, config: Config): Promise<Response> {
     const { matcher } = config;
     for (const [name, value] of req.headers) {
-      if (!CREDENTIAL_HEADERS.has(name) && matcher.find(value).length)
+      if (!CREDENTIAL_HEADERS.has(name) && matcher.matches(value))
         return refuse(`protected term in the ${name} header`);
     }
-    if (matcher.find(url.pathname + url.search).length) return refuse("protected term in the request URL");
+    if (matcher.matches(url.pathname + url.search)) return refuse("protected term in the request URL");
 
     let body: string | undefined;
     const bytes = new Uint8Array(await req.arrayBuffer());

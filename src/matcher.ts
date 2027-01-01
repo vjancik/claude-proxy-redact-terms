@@ -3,6 +3,11 @@
 // Text is matched against normalised "views" (accents folded, zero-width characters removed,
 // escapes such as \u010d or %20 decoded). Every view keeps a map back to the original offsets,
 // so replacements always apply to the original text.
+//
+// Terms are looked up through an index (see term-index.ts), so the cost depends on the amount of text rather than
+// on the number of terms. Regexes and typo matching can't use it and scan the text once per rule.
+
+import { type IndexedTerm, lowerCase, plainRegex, TermIndex } from "./term-index.ts";
 
 export interface MatchOptions {
   case: "insensitive" | "sensitive";
@@ -40,14 +45,25 @@ interface Range {
 interface Hit extends Range {
   label?: string;
 }
+/** A hit before merging. When rules match the same text, the one that comes first in the config wins. */
+interface RawHit extends Hit {
+  order: number;
+}
 
+interface Fuzzy {
+  target: string;
+  words: number;
+  distance: number;
+  caseSensitive: boolean;
+}
+
+/** A compiled rule is looked up through the index (term) or scans the whole text (regex, fuzzy). */
 interface CompiledRule {
   label?: string;
   foldAccents: boolean;
-  /** Lower-case text that must be present for the regex to have any chance of matching. */
-  needle?: string;
+  term?: IndexedTerm;
   regex?: RegExp;
-  fuzzy?: { target: string; words: number; distance: number; caseSensitive: boolean };
+  fuzzy?: Fuzzy;
 }
 
 const UNDECOMPOSED: Record<string, string> = {
@@ -58,6 +74,7 @@ const UNDECOMPOSED: Record<string, string> = {
   đ: "d",
   Đ: "D",
   ß: "ss",
+  ẞ: "SS",
   æ: "ae",
   Æ: "AE",
   œ: "oe",
@@ -98,7 +115,7 @@ function decodeAt(source: string, index: number): [string, number] | null {
 function buildView(source: string, foldAccents: boolean, decode: boolean): View {
   // eslint-disable-next-line no-control-regex
   if (!decode && /^[\x00-\x7f]*$/.test(source)) {
-    return { text: source, lower: source.toLowerCase(), map: null, sourceLength: source.length };
+    return { text: source, lower: lowerCase(source), map: null, sourceLength: source.length };
   }
   const parts: string[] = [];
   const map: number[] = [];
@@ -120,7 +137,7 @@ function buildView(source: string, foldAccents: boolean, decode: boolean): View 
     i += length;
   }
   const text = parts.join("");
-  return { text, lower: text.toLowerCase(), map, sourceLength: source.length };
+  return { text, lower: lowerCase(text), map, sourceLength: source.length };
 }
 
 function toSource(view: View, start: number, end: number): Range {
@@ -187,17 +204,15 @@ function compile(spec: RuleSpec): CompiledRule[] {
   const suffixes = [...(options.plural ? ["s", "es"] : []), ...options.suffixes.map((s) => foldText(s, foldAccents))];
   const suffix = endsWithLetter && suffixes.length ? `(?:${suffixes.map(escapeRegex).join("|")})?` : "";
   const word = options.boundary === "word";
-  const source =
-    (word ? leftBoundary(Array.from(first)[0]!) : "") +
-    patterns.join(GAP) +
-    suffix +
-    (word ? rightBoundary(Array.from(last).at(-1)!) : "");
-
-  const needles = tokens.map((t, i) => (endsWithY && i === tokens.length - 1 ? t.slice(0, -1) : t));
-  const needle = needles.reduce((a, b) => (b.length > a.length ? b : a)).toLowerCase();
-  const rules: CompiledRule[] = [
-    { label, foldAccents, needle, regex: new RegExp(source, caseSensitive ? "gu" : "giu") },
-  ];
+  const indexed: IndexedTerm = {
+    words: tokens.map((t, i) => lowerCase(endsWithY && i === tokens.length - 1 ? t.slice(0, -1) : t)),
+    patterns,
+    gap: GAP,
+    before: word ? leftBoundary(Array.from(first)[0]!) : "",
+    after: suffix + (word ? rightBoundary(Array.from(last).at(-1)!) : ""),
+    caseSensitive,
+  };
+  const rules: CompiledRule[] = [{ label, foldAccents, term: indexed }];
 
   if (options.typos > 0) {
     const target = tokens.join("");
@@ -208,7 +223,7 @@ function compile(spec: RuleSpec): CompiledRule[] {
       label,
       foldAccents,
       fuzzy: {
-        target: caseSensitive ? target : target.toLowerCase(),
+        target: caseSensitive ? target : lowerCase(target),
         words: tokens.length,
         distance: options.typos,
         caseSensitive,
@@ -217,7 +232,18 @@ function compile(spec: RuleSpec): CompiledRule[] {
   }
   if (options.encoded) {
     for (const form of encodedForms(spec.term)) {
-      rules.push({ label, foldAccents: false, needle: form.toLowerCase(), regex: new RegExp(escapeRegex(form), "gu") });
+      rules.push({
+        label,
+        foldAccents: false,
+        term: {
+          words: [lowerCase(form)],
+          patterns: [escapeRegex(form)],
+          gap: "",
+          before: "",
+          after: "",
+          caseSensitive: true,
+        },
+      });
     }
   }
   return rules;
@@ -248,10 +274,8 @@ function editDistance(a: string, b: string, limit: number): number {
 const WHOLE_WORDS = /[\p{L}\p{N}]+/gu;
 const WORD_PARTS = /\p{Lu}+(?!\p{Ll})|\p{Lu}?\p{Ll}+|\p{L}|\p{N}+/gu;
 
-function* fuzzyMatches(view: View, rule: NonNullable<CompiledRule["fuzzy"]>): Generator<Range> {
-  const text = rule.caseSensitive ? view.text : view.lower;
-  // Case folding can change the length of rare characters, which would break the offsets.
-  const haystack = text.length === view.text.length ? text : view.text;
+function* fuzzyMatches(view: View, rule: Fuzzy): Generator<Range> {
+  const haystack = rule.caseSensitive ? view.text : view.lower;
   for (const pattern of [WHOLE_WORDS, WORD_PARTS]) {
     const words = Array.from(view.text.matchAll(pattern), (m) => ({ start: m.index, end: m.index + m[0].length }));
     for (let i = 0; i < words.length; i++) {
@@ -273,79 +297,107 @@ function* fuzzyMatches(view: View, rule: NonNullable<CompiledRule["fuzzy"]>): Ge
   }
 }
 
-const CACHE_MIN_LENGTH = 200;
+/** The rules of one matcher, split by how they are searched. */
+class RuleSet {
+  private readonly indexes: { foldAccents: boolean; index: TermIndex<{ label?: string; order: number }> }[] = [];
+  private readonly scanned: (CompiledRule & { order: number })[];
+
+  constructor(compiled: CompiledRule[], useIndex = true) {
+    const rules = compiled.map((rule, order) => ({
+      ...rule,
+      order,
+      ...(rule.term && !useIndex && { term: undefined, regex: plainRegex(rule.term) }),
+    }));
+    this.scanned = rules.filter((r) => !r.term);
+    for (const foldAccents of [true, false]) {
+      const terms = rules.flatMap(({ term, label, order, ...r }) =>
+        term && r.foldAccents === foldAccents ? [{ ...term, value: { label, order } }] : [],
+      );
+      if (terms.length) this.indexes.push({ foldAccents, index: new TermIndex(terms) });
+    }
+  }
+
+  find(source: string): RawHit[] {
+    const hits: RawHit[] = [];
+    const decodes = /[\\%&]/.test(source) ? [false, true] : [false];
+    for (const decode of decodes) {
+      const views = new Map<boolean, View>();
+      const view = (fold: boolean) => {
+        let v = views.get(fold);
+        if (!v) views.set(fold, (v = buildView(source, fold, decode)));
+        return v;
+      };
+      for (const { foldAccents, index } of this.indexes) {
+        const v = view(foldAccents);
+        index.search(v.text, v.lower, (start, end, rule) => hits.push({ ...toSource(v, start, end), ...rule }));
+      }
+      for (const { label, order, foldAccents, fuzzy, regex } of this.scanned) {
+        const v = view(foldAccents);
+        const matches = fuzzy
+          ? fuzzyMatches(v, fuzzy)
+          : Array.from(v.text.matchAll(regex!), (m) => ({ start: m.index, end: m.index + m[0].length }));
+        for (const m of matches) if (m.end > m.start) hits.push({ ...toSource(v, m.start, m.end), label, order });
+      }
+    }
+    return hits;
+  }
+}
+
+const placeholderError = (label?: string) =>
+  new Error(`a term matches the placeholder ${label ? "label of a rule" : "text [REDACTED]"}`);
+
+/** Throws when a rule can't be used. Messages never quote the term. */
+export function validate(spec: RuleSpec) {
+  if (new RuleSet(compile(spec)).find(placeholder(spec.label)).length) throw placeholderError(spec.label);
+}
+
 const CACHE_MAX_CHARS = 32_000_000;
+/** Rough memory cost of a cache entry besides its text, in characters. */
+const CACHE_ENTRY_CHARS = 50;
 
 export class Matcher {
-  private readonly rules: CompiledRule[];
-  private readonly allowed: CompiledRule[];
+  private readonly rules: RuleSet;
+  private readonly allowed: RuleSet;
   // Each request resends the whole conversation, so most strings have been seen before.
   private cache = new Map<string, string>();
   private previousCache = new Map<string, string>();
   private cachedChars = 0;
 
-  constructor(specs: RuleSpec[], allow: RuleSpec[] = []) {
-    this.rules = specs.flatMap(compile);
-    this.allowed = allow.flatMap(compile);
+  /** Without the index, results are the same but slow. Tests use that as the reference. */
+  constructor(specs: RuleSpec[], allow: RuleSpec[] = [], useIndex = true) {
+    this.rules = new RuleSet(specs.flatMap(compile), useIndex);
+    this.allowed = new RuleSet(allow.flatMap(compile), useIndex);
     for (const label of new Set(specs.map((s) => s.label))) {
-      if (this.find(placeholder(label)).length) {
-        throw new Error(`a term matches the placeholder ${label ? "label of a rule" : "text [REDACTED]"}`);
-      }
+      if (this.find(placeholder(label)).length) throw placeholderError(label);
     }
-  }
-
-  get size() {
-    return this.rules.length;
-  }
-
-  private run(rules: CompiledRule[], source: string): Hit[] {
-    const hits: Hit[] = [];
-    const views = new Map<string, View>();
-    const view = (fold: boolean, decode: boolean) => {
-      const key = `${fold}${decode}`;
-      let v = views.get(key);
-      if (!v) views.set(key, (v = buildView(source, fold, decode)));
-      return v;
-    };
-    const decodes = /[\\%&]/.test(source) ? [false, true] : [false];
-    for (const rule of rules) {
-      for (const decode of decodes) {
-        const v = view(rule.foldAccents, decode);
-        if (rule.fuzzy) {
-          for (const m of fuzzyMatches(v, rule.fuzzy)) hits.push({ ...toSource(v, m.start, m.end), label: rule.label });
-        } else if (!rule.needle || v.lower.includes(rule.needle)) {
-          for (const m of v.text.matchAll(rule.regex!)) {
-            if (m[0]) hits.push({ ...toSource(v, m.index, m.index + m[0].length), label: rule.label });
-          }
-        }
-      }
-    }
-    return hits;
   }
 
   /** Non-overlapping hits in order of position. */
   find(source: string): Hit[] {
-    let hits = this.run(this.rules, source);
+    let hits = this.rules.find(source);
     if (!hits.length) return hits;
-    const allowed = this.run(this.allowed, source);
+    const allowed = this.allowed.find(source);
     hits = hits.filter((h) => !allowed.some((a) => a.start <= h.start && h.end <= a.end));
-    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+    hits.sort((a, b) => a.start - b.start || b.end - a.end || a.order - b.order);
     const merged: Hit[] = [];
     for (const hit of hits) {
       const last = merged.at(-1);
       if (last && hit.start < last.end) {
         last.end = Math.max(last.end, hit.end);
         last.label ??= hit.label;
-      } else merged.push({ ...hit });
+      } else merged.push({ start: hit.start, end: hit.end, label: hit.label });
     }
     return merged;
+  }
+
+  matches(source: string): boolean {
+    return this.redact(source) !== source;
   }
 
   /** Replaces every hit. The result is guaranteed to contain no further hits. */
   redact(source: string, onHit?: (label: string) => void): string {
     if (!source) return source;
-    const cacheable = source.length >= CACHE_MIN_LENGTH;
-    const cached = cacheable ? (this.cache.get(source) ?? this.previousCache.get(source)) : undefined;
+    const cached = this.cache.get(source) ?? this.previousCache.get(source);
     if (cached !== undefined) return this.remember(source, cached);
 
     let text = source;
@@ -362,16 +414,16 @@ export class Matcher {
       }
       text = out + text.slice(position);
     }
-    return cacheable ? this.remember(source, text) : text;
+    return this.remember(source, text);
   }
 
   private remember(source: string, result: string): string {
     if (this.cache.has(source)) return result;
-    this.cachedChars += source.length;
+    this.cachedChars += source.length + CACHE_ENTRY_CHARS;
     if (this.cachedChars > CACHE_MAX_CHARS) {
       this.previousCache = this.cache;
       this.cache = new Map();
-      this.cachedChars = source.length;
+      this.cachedChars = source.length + CACHE_ENTRY_CHARS;
     }
     this.cache.set(source, result);
     return result;
