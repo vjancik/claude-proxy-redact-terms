@@ -1,0 +1,9 @@
+#!/bin/sh
+# Enabled by the "prepare" script, which runs on `bun install`.
+set -e
+
+# Formats staged files and stages the result. Stops if a file is only partly staged.
+bun fmt --staged
+
+# Type checks the whole project, because a change can break files that aren't staged.
+bun check

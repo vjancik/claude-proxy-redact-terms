@@ -1,0 +1,21 @@
+{
+  "name": "claude-filter",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "claude-filter": "index.ts"
+  },
+  "scripts": {
+    "prepare": "git config core.hooksPath .githooks || true",
+    "test": "bun test",
+    "format": "bun fmt",
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}
