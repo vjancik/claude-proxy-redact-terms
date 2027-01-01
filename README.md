@@ -49,6 +49,8 @@ label = "CLIENT_A"      # Claude sees [REDACTED:CLIENT_A]
 
 Set options under `[defaults]` or on a single `[[rule]]`. Rules can also use `regex`, and `allow` lists exceptions. Values in `.env` files are hidden automatically.
 
+See [config examples](docs/config-examples.md) for names, word lists, patterns and secrets, each with what Claude sees.
+
 ### Load existing word lists
 
 ```toml
