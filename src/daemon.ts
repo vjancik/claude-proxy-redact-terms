@@ -6,6 +6,9 @@ import type { Health } from "./proxy.ts";
 import { VERSION } from "./version.ts";
 
 export const ENTRY = join(import.meta.dir, "..", "index.ts");
+// Bun would otherwise load .env and bunfig.toml from the project it runs in. They could turn off certificate checks,
+// reroute requests, or run the project's own code inside the filter.
+export const RUN_ARGS = ["--no-env-file", `--config=${join(import.meta.dir, "..", "bunfig.toml")}`, ENTRY];
 
 /** The running proxy's state, null if nothing listens, or "foreign" if something else uses the port. */
 export async function getHealth(port: number, session?: string): Promise<Health | "foreign" | null> {
@@ -44,7 +47,7 @@ export async function ensureProxy(root: string): Promise<{ port: number }> {
     health = null;
   }
   if (!health) {
-    spawn(process.execPath, [ENTRY, "serve", root], {
+    spawn(process.execPath, [...RUN_ARGS, "serve", root], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,

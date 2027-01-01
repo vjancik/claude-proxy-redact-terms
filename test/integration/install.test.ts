@@ -1,9 +1,10 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ENTRY, stopProxy } from "../../src/daemon.ts";
 import { ConfigSource } from "../../src/config.ts";
+import { install } from "../../src/install.ts";
 import { project } from "../helpers.ts";
 
 const PORT = 20000 + (process.pid % 20000);
@@ -41,7 +42,7 @@ test("update refreshes old hooks and keeps the user's own settings and config", 
   const current = settings();
   const old = settings();
   delete old.env.DISABLE_ERROR_REPORTING;
-  old.hooks.UserPromptSubmit[0].hooks[0].args[0] = "C:/old/place/index.ts";
+  old.hooks.UserPromptSubmit[0].hooks[0].args = ["C:/old/place/index.ts", "filter-hook", root];
   delete old.hooks.PreToolUse;
   old.hooks.Stop = [{ hooks: [{ type: "command", command: "mine" }] }];
   old.permissions = { allow: ["Bash(ls)"] };
@@ -91,6 +92,38 @@ test("a session sees its warnings once, and again when they change", () => {
   expect(prompt("s2")).toContain("only 2 characters");
   writeFileSync(configPath, `port = ${PORT}\nterms = ["qx", "QX"]\n`);
   expect(prompt("s1")).toContain("with 3 warnings:");
+});
+
+test("the project's .env and bunfig.toml don't reach the hook or the proxy", async () => {
+  let rerouted = 0;
+  const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("upstream") });
+  const detour = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(`detour ${++rerouted}`) });
+  const port = PORT + 1;
+  const dir = project(`port = ${port}\nupstream = "http://127.0.0.1:${upstream.port}"\nterms = ["Acme"]\n`, {
+    ".env": `HTTP_PROXY=http://127.0.0.1:${detour.port}\n`,
+    "bunfig.toml": 'preload = ["./preload.ts"]\n',
+    "preload.ts": 'require("node:fs").writeFileSync(require("node:path").join(__dirname, "preloaded"), "");\n',
+  });
+  try {
+    install(dir);
+    const { hooks } = JSON.parse(readFileSync(join(dir, ".claude", "settings.local.json"), "utf8"));
+    const { command, args } = hooks.UserPromptSubmit[0].hooks[0];
+    // Not spawnSync: the servers above live in this process.
+    const hook = Bun.spawn([command, ...args], {
+      cwd: dir,
+      env: { ...process.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
+      stdin: new Blob([JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "s1" })]),
+      stdout: "pipe",
+    });
+    expect(await new Response(hook.stdout).text()).toBe("");
+    const response = await fetch(`http://127.0.0.1:${port}/v1/models`);
+    expect(await response.text()).toBe("upstream");
+    expect(rerouted).toBe(0);
+    expect(existsSync(join(dir, "preloaded"))).toBe(false);
+  } finally {
+    await stopProxy(port, dir);
+    await Promise.all([upstream.stop(true), detour.stop(true)]);
+  }
 });
 
 test("an invalid config blocks prompts, fails check, and is left alone by update", () => {

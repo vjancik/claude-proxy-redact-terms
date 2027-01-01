@@ -2,7 +2,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { CONFIG_FILE, readPort } from "./config.ts";
-import { ENTRY } from "./daemon.ts";
+import { RUN_ARGS } from "./daemon.ts";
 import { TEMPLATE } from "./template.ts";
 
 interface Hook {
@@ -50,7 +50,7 @@ function writeSettings(root: string, settings: Settings) {
   writeFileSync(settingsPath(root), JSON.stringify(settings, null, 2) + "\n");
 }
 
-const isOurs = (hook: Hook) => hook.url?.includes("/__filter/") || hook.args?.[1] === "filter-hook";
+const isOurs = (hook: Hook) => hook.url?.includes("/__filter/") || hook.args?.includes("filter-hook");
 
 function withoutOurs(settings: Settings): Settings {
   const hooks: Record<string, HookGroup[]> = {};
@@ -87,7 +87,7 @@ function withOurs(existing: Settings, root: string, port: number): Settings {
   const command: Hook = {
     type: "command",
     command: process.execPath,
-    args: [ENTRY, "filter-hook", root],
+    args: [...RUN_ARGS, "filter-hook", root],
     timeout: 30,
     onFailure: "block",
   };

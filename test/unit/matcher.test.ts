@@ -154,6 +154,13 @@ describe("config mistakes are errors that don't quote terms", () => {
   });
 });
 
+test("keeps positions right between plain text, accents and escapes", () => {
+  const plain = "plain text, 100 % of it & more";
+  const hidden = ["Acme", "Ácme", "\\u0061cme", "%41cme"];
+  const parts = [plain, "Acme", "č😀ß", "Ácme", "\\u0061cme", plain, "%41cme", "&amp;", "Acme", "\\", "č"];
+  expect(redact(acme, parts.join("|"))).toBe(parts.map((p) => (hidden.includes(p) ? R : p)).join("|"));
+});
+
 test("large input stays fast", () => {
   const terms = Array.from({ length: 300 }, (_, i) => `"Client${String.fromCharCode(97 + (i % 26))}x Name${i}"`).join(
     ",",

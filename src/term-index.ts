@@ -46,6 +46,8 @@ export function lowerCase(text: string): string {
 
 export class TermIndex<T> {
   private readonly root: Node<T> = { next: new Map(), entries: [] };
+  /** The root's ASCII children. Every position in a text starts here, and an array is faster than a Map. */
+  private readonly first: (Node<T> | undefined)[] = new Array(128).fill(undefined);
   private searches = 0;
 
   constructor(terms: (IndexedTerm & { value: T })[]) {
@@ -68,13 +70,15 @@ export class TermIndex<T> {
       }
       node.entries.push({ term, value, anchor, lastEnd: 0, search: 0 });
     }
+    for (const [code, node] of this.root.next) if (code < 128) this.first[code] = node;
   }
 
   /** `lower` must be `lowerCase(text)`. */
   search(text: string, lower: string, onMatch: (start: number, end: number, value: T) => void) {
     const search = ++this.searches;
     for (let position = 0; position < lower.length; position++) {
-      let node = this.root.next.get(lower.charCodeAt(position));
+      const code = lower.charCodeAt(position);
+      let node = code < 128 ? this.first[code] : this.root.next.get(code);
       for (let next = position + 1; node; next++) {
         for (const entry of node.entries) {
           const regex = (entry.regex ??= anchoredRegex(entry));

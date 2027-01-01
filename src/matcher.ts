@@ -121,6 +121,17 @@ function buildView(source: string, foldAccents: boolean, decode: boolean): View 
   const map: number[] = [];
   for (let i = 0; i < source.length;) {
     const code = source.charCodeAt(i);
+    // Plain ASCII needs no change, so it is copied in runs up to the next accent or possible escape.
+    if (code < 0x80 && !(decode && (code === 92 || code === 37 || code === 38))) {
+      let end = i + 1;
+      for (; end < source.length; end++) {
+        const c = source.charCodeAt(end);
+        if (c >= 0x80 || (decode && (c === 92 || c === 37 || c === 38))) break;
+      }
+      parts.push(source.slice(i, end));
+      for (; i < end; i++) map.push(i);
+      continue;
+    }
     let text: string;
     let length: number;
     const decoded = decode && (code === 92 || code === 37 || code === 38) ? decodeAt(source, i) : null;
