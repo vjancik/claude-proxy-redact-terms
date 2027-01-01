@@ -9,6 +9,7 @@
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || true",
     "test": "bun test",
+    "test:quick": "bun test test/unit test/integration",
     "format": "bun fmt",
     "typecheck": "bun check"
   },

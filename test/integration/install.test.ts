@@ -2,8 +2,8 @@ import { afterAll, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ENTRY, stopProxy } from "../src/daemon.ts";
-import { project } from "./helpers.ts";
+import { ENTRY, stopProxy } from "../../src/daemon.ts";
+import { project } from "../helpers.ts";
 
 const PORT = 20000 + (process.pid % 20000);
 const root = project(`port = ${PORT}\nterms = ["qx"]\n`);

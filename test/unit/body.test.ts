@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { redactBody } from "../src/body.ts";
-import { handleToolHook } from "../src/hooks.ts";
-import { load } from "./helpers.ts";
+import { redactBody } from "../../src/body.ts";
+import { handleToolHook } from "../../src/hooks.ts";
+import { load } from "../helpers.ts";
 
 const config = load(`terms = ["Acme"]`);
 const user = (...content: unknown[]) => ({ model: "m", messages: [{ role: "user", content }] });

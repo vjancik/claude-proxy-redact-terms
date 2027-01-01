@@ -7,3 +7,6 @@ bun fmt --staged
 
 # Type checks the whole project, because a change can break files that aren't staged.
 bun check
+
+# Skips test/claude, which is slower and needs Claude Code installed.
+bun run test:quick

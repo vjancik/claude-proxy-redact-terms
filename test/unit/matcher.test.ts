@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { load, redact } from "./helpers.ts";
+import { load, redact } from "../helpers.ts";
 
 const R = "[REDACTED]";
 const nimbus = `terms = ["Project Nimbus"]`;

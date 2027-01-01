@@ -101,11 +101,18 @@ Images and PDFs are withheld by default because they can't be searched. An MCP t
 ## Development
 
 ```bash
-bun test
+bun run test:quick   # everything except test/claude
+bun test             # all tests
 bun fmt
 bun check
 ```
 
-`bun install` turns on a pre-commit hook that formats staged files and type checks the project. If a file is only partly staged, the hook stops so that unfinished changes aren't committed: stage the rest, or put it away with `git stash --keep-index`.
+| Folder             | Tests                                         | Needs Claude Code |
+| ------------------ | --------------------------------------------- | ----------------- |
+| `test/unit`        | Matching, config and request redaction        | No                |
+| `test/integration` | The command line, hooks and a running proxy   | No                |
+| `test/claude`      | The real Claude Code against a fake local API | Yes               |
 
-`test/e2e.test.ts` runs your installed Claude Code against a fake local API and checks everything it receives. Run it after updating Claude Code.
+`bun install` turns on a pre-commit hook that formats staged files, type checks the project and runs the quick tests. If a file is only partly staged, the hook stops so that unfinished changes aren't committed: stage the rest, or put it away with `git stash --keep-index`.
+
+Run `bun test` after updating Claude Code: `test/claude` checks that nothing sensitive reaches the API.

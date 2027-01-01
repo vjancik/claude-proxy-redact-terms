@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { ConfigError } from "../src/config.ts";
-import { TEMPLATE } from "../src/template.ts";
-import { load } from "./helpers.ts";
+import { ConfigError } from "../../src/config.ts";
+import { TEMPLATE } from "../../src/template.ts";
+import { load } from "../helpers.ts";
 
 const warnings = (toml: string, files?: Record<string, string>) => load(toml, files).warnings;
 function errors(toml: string): string[] {

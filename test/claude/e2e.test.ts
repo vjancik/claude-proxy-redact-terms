@@ -14,9 +14,9 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfigSource } from "../src/config.ts";
-import { getHealth, stopProxy } from "../src/daemon.ts";
-import { install, uninstall } from "../src/install.ts";
+import { ConfigSource } from "../../src/config.ts";
+import { getHealth, stopProxy } from "../../src/daemon.ts";
+import { install, uninstall } from "../../src/install.ts";
 
 function findClaude(): string | null {
   if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
